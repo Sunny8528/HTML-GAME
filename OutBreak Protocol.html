@@ -1,0 +1,545 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Pixel Outbreak Prototype</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap');
+        body {
+            background-color: #1a1a2e;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            margin: 0;
+            flex-direction: column;
+            font-family: 'Inter', sans-serif;
+            padding: 20px;
+        }
+        canvas {
+            border: 4px solid #3d0000;
+            background-color: #000; /* Set canvas background to black like the image frame */
+            image-rendering: pixelated;
+            max-width: 90vw;
+            max-height: 90vh;
+            border-radius: 8px;
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+        }
+        .controls-info {
+            color: #fff;
+            margin-top: 20px;
+            text-align: center;
+        }
+        .controls-info kbd {
+            display: inline-block;
+            padding: 2px 6px;
+            border: 1px solid #777;
+            border-radius: 3px;
+            box-shadow: 0 1px 0 rgba(0, 0, 0, 0.2);
+            background-color: #222;
+            color: #f0f0f0;
+            font-family: 'Press Start 2P', monospace;
+            font-size: 10px;
+            margin: 0 2px;
+        }
+        h1 {
+            color: #ffcc00;
+            font-family: 'Press Start 2P', monospace;
+            text-shadow: 2px 2px #000;
+            margin-bottom: 10px;
+        }
+        .message-box {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            background: rgba(0, 0, 0, 0.8);
+            border: 4px solid #ff0000;
+            border-radius: 10px;
+            padding: 20px 40px;
+            color: #fff;
+            text-align: center;
+            font-family: 'Press Start 2P', monospace;
+            z-index: 10;
+            display: none;
+            box-shadow: 0 0 20px #ff0000;
+        }
+    </style>
+</head>
+<body>
+
+    <h1 class="text-2xl sm:text-4xl">OUTBREAK PROTOCOL</h1>
+    <canvas id="gameCanvas" width="800" height="400"></canvas>
+
+    <div class="controls-info">
+        <p>
+            <kbd>A</kbd> <kbd>D</kbd> - Move |
+            <kbd>W</kbd> - Jump |
+            <kbd>Space</kbd> - Shoot
+        </p>
+    </div>
+
+    <div id="messageBox" class="message-box">
+        <p id="messageText"></p>
+        <button onclick="startGame()" class="mt-4 bg-red-600 hover:bg-red-700 text-white py-2 px-4 rounded-md text-sm cursor-pointer shadow-lg transition duration-150">
+            Restart
+        </button>
+    </div>
+
+    <script>
+        // --- Global Firebase Variables (Required Setup) ---
+        // Access global variables using window scope check to avoid ReferenceError on initialization.
+        const appId = typeof window.__app_id !== 'undefined' ? window.__app_id : 'default-app-id';
+        const firebaseConfig = typeof window.__firebase_config !== 'undefined' ? JSON.parse(window.__firebase_config) : {};
+        const initialAuthToken = typeof window.__initial_auth_token !== 'undefined' ? window.__initial_auth_token : null;
+        
+        // NOTE: Firebase is not strictly needed for this single-player game,
+        // but the environment mandates including the setup.
+
+        // --- Game Setup ---
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        const messageBox = document.getElementById('messageBox');
+        const messageText = document.getElementById('messageText');
+
+        // Game Constants
+        const GRAVITY = 0.5;
+        const PLAYER_SPEED = 4;
+        const JUMP_FORCE = -12;
+        const PROJECTILE_SPEED = 10;
+
+        let gameLoopInterval;
+        let isGameOver = false;
+
+        // Key State
+        const keys = {
+            a: false,
+            d: false,
+            w: false,
+            space: false
+        };
+
+        // Player object
+        let player = {
+            x: 50,
+            y: 300,
+            width: 15,
+            height: 30,
+            vx: 0,
+            vy: 0,
+            onGround: false,
+            health: 3,
+            color: '#ff4d4d', // Red/Blue color scheme
+            facing: 1 // 1 for right, -1 for left
+        };
+
+        // Function to handle player damage and respawn
+        function takeDamageAndRespawn() {
+            player.health -= 1;
+            
+            // Respawn at the starting position
+            player.x = 50; 
+            player.y = 300;
+            // Reset vertical velocity to prevent strange movement after teleport
+            player.vy = 0; 
+            
+            if (player.health <= 0) {
+                endGame("Game Over! You were defeated by the outbreak.");
+            }
+        }
+
+        // Enemy class
+        class Enemy {
+            constructor(x, y, width, height, color) {
+                this.x = x;
+                this.y = y;
+                this.width = width;
+                this.height = height;
+                this.color = color;
+                this.vx = -1; // Starts moving left
+                this.vy = 0;
+                this.onGround = false;
+                this.health = 1;
+                this.isAlive = true;
+                this.patrolRange = 50;
+                this.startX = x;
+            }
+
+            draw() {
+                if (!this.isAlive) return;
+                ctx.fillStyle = this.color;
+                ctx.fillRect(this.x, this.y, this.width, this.height);
+                // Draw a simple gun
+                ctx.fillStyle = '#654321';
+                ctx.fillRect(this.x + (this.vx > 0 ? this.width : -5), this.y + 10, 10, 3);
+            }
+
+            update(platforms) {
+                if (!this.isAlive) return;
+
+                // Simple AI: Patrol logic
+                if (this.x < this.startX - this.patrolRange || this.x > this.startX + this.patrolRange) {
+                    this.vx *= -1;
+                }
+                this.x += this.vx;
+
+                // Apply gravity
+                this.vy += GRAVITY;
+                this.y += this.vy;
+
+                this.onGround = false;
+                this.handleCollision(platforms);
+
+                // Simple collision with player
+                if (
+                    player.x < this.x + this.width &&
+                    player.x + player.width > this.x &&
+                    player.y < this.y + this.height &&
+                    player.y + player.height > this.y
+                ) {
+                    // Collision detected
+                    takeDamageAndRespawn();
+                }
+            }
+
+            handleCollision(platforms) {
+                platforms.forEach(p => {
+                    if (
+                        this.x < p.x + p.width &&
+                        this.x + this.width > p.x &&
+                        this.y < p.y + p.height &&
+                        this.y + this.height > p.y
+                    ) {
+                        // Vertical collision
+                        if (this.vy > 0 && this.y + this.height - this.vy <= p.y) {
+                            this.y = p.y - this.height;
+                            this.vy = 0;
+                            this.onGround = true;
+                        } else if (this.vy < 0 && this.y - this.vy >= p.y + p.height) {
+                            this.y = p.y + p.height;
+                            this.vy = 0;
+                        }
+
+                        // Horizontal collision
+                        if (this.x + this.width - this.vx <= p.x || this.x - this.vx >= p.x + p.width) {
+                            // If hit wall, reverse patrol direction
+                            this.vx *= -1;
+                        }
+                    }
+                });
+            }
+        }
+
+        // Projectile class
+        class Projectile {
+            constructor(x, y, direction) {
+                this.x = x;
+                this.y = y;
+                this.width = 8;
+                this.height = 3;
+                this.vx = direction * PROJECTILE_SPEED;
+                this.isLive = true;
+                this.color = '#ffcc00'; // Yellow bullet
+            }
+
+            draw() {
+                if (!this.isLive) return;
+                ctx.fillStyle = this.color;
+                ctx.fillRect(this.x, this.y, this.width, this.height);
+            }
+
+            update() {
+                if (!this.isLive) return;
+                this.x += this.vx;
+
+                // 1. Check for collision with platforms (walls, ceilings, floors)
+                for (const p of platforms) {
+                    if (
+                        this.x < p.x + p.width &&
+                        this.x + this.width > p.x &&
+                        this.y < p.y + p.height &&
+                        this.y + this.height > p.y
+                    ) {
+                        this.isLive = false; // Bullet hits platform and is destroyed
+                        return;
+                    }
+                }
+                
+                // 2. Check for canvas boundaries (if it misses a platform boundary)
+                if (this.x < 0 || this.x > canvas.width || this.y < 0 || this.y > canvas.height) {
+                    this.isLive = false;
+                    return;
+                }
+
+                // 3. Check collision with enemies
+                enemies.forEach(enemy => {
+                    if (enemy.isAlive &&
+                        this.x < enemy.x + enemy.width &&
+                        this.x + this.width > enemy.x &&
+                        this.y < enemy.y + enemy.height &&
+                        this.y + this.height > enemy.y
+                    ) {
+                        this.isLive = false; // Bullet is destroyed
+                        enemy.health -= 1;
+                        if (enemy.health <= 0) {
+                            enemy.isAlive = false;
+                            checkWinCondition();
+                        }
+                    }
+                });
+            }
+        }
+
+        // Level Geometry (Platforms and Walls)
+        const platforms = [
+            // Main floor (Dark Grey Base)
+            { x: 0, y: 350, width: 800, height: 50, color: '#333333' },
+
+            // Lowered section (Step up)
+            { x: 0, y: 330, width: 400, height: 20, color: '#555555' }, // Base platform 1
+
+            // Elevated platform
+            { x: 400, y: 300, width: 400, height: 50, color: '#333333' }, // Base platform 2 (higher section)
+
+            // Red carpet/trim on main platforms
+            { x: 0, y: 320, width: 400, height: 10, color: '#a00000' },
+            { x: 400, y: 290, width: 400, height: 10, color: '#a00000' },
+
+            // Brown Brick Ceiling/Walls (Top Layer)
+            { x: 0, y: 0, width: 800, height: 40, color: '#582c0e' }, // Ceiling
+            // LEFT WALL - NO LONGER FATAL
+            { x: 0, y: 0, width: 20, height: 350, color: '#582c0e' }, 
+            // RIGHT WALL - NO LONGER FATAL
+            { x: 780, y: 0, width: 20, height: 350, color: '#582c0e' }, 
+
+            // Ceiling structures (to match the image)
+            { x: 100, y: 40, width: 80, height: 40, color: '#582c0e' },
+            { x: 250, y: 40, width: 80, height: 40, color: '#582c0e' },
+            { x: 500, y: 40, width: 80, height: 40, color: '#582c0e' },
+        ];
+
+        // Level elements (Doors, Window - for drawing only)
+        const environmentElements = [
+            // Interior Wall Color (Light Grey)
+            { x: 20, y: 40, width: 760, height: 310, color: '#e0e0e0' },
+
+            // Doors (Brown)
+            { x: 150, y: 270, width: 40, height: 60, color: '#654321' },
+            { x: 350, y: 270, width: 40, height: 60, color: '#654321' },
+            { x: 550, y: 240, width: 40, height: 60, color: '#654321' },
+            { x: 730, y: 240, width: 40, height: 60, color: '#654321' },
+        ];
+
+        let enemies = [];
+        let projectiles = [];
+        let score = 0;
+
+        // --- Initialization ---
+
+        function initGame() {
+            // Player starts here
+            player.x = 50; 
+            player.y = 300;
+            player.vx = 0;
+            player.vy = 0;
+            player.health = 3;
+            score = 0;
+            isGameOver = false;
+
+            // Reset/Setup Enemies
+            enemies = [
+                // Enemy 1: On the elevated platform
+                new Enemy(500, 270, 15, 30, '#006400'),
+                // Enemy 2: On the elevated platform
+                new Enemy(700, 270, 15, 30, '#006400')
+            ];
+            projectiles = [];
+        }
+
+        // --- Event Handlers (Unchanged) ---
+
+        window.addEventListener('keydown', (e) => {
+            const key = e.key.toLowerCase();
+            if (keys.hasOwnProperty(key)) {
+                keys[key] = true;
+                e.preventDefault(); // Prevent default action for game keys
+            }
+            if ((key === 'w' || key === ' ') && player.onGround && !isGameOver) {
+                player.vy = JUMP_FORCE;
+                player.onGround = false;
+            }
+        });
+
+        window.addEventListener('keyup', (e) => {
+            const key = e.key.toLowerCase();
+            if (keys.hasOwnProperty(key)) {
+                keys[key] = false;
+            }
+        });
+
+        canvas.addEventListener('mousedown', (e) => {
+            if (!isGameOver) {
+                // Shoot with mouse click (Space is for jump/shoot in common games, but using click here)
+                fireProjectile();
+            }
+        });
+
+        function fireProjectile() {
+            // Player fires a projectile in the direction they are facing
+            const startX = player.x + (player.facing > 0 ? player.width : -8);
+            const startY = player.y + player.height / 2 - 1;
+            projectiles.push(new Projectile(startX, startY, player.facing));
+        }
+
+        // --- Game Functions ---
+
+        function updatePlayer() {
+            if (isGameOver) return;
+
+            // Apply horizontal movement
+            player.vx = 0;
+            if (keys.a) {
+                player.vx = -PLAYER_SPEED;
+                player.facing = -1;
+            }
+            if (keys.d) {
+                player.vx = PLAYER_SPEED;
+                player.facing = 1;
+            }
+
+            // Apply gravity
+            player.vy += GRAVITY;
+
+            // Apply velocity
+            player.x += player.vx;
+            player.y += player.vy;
+
+            // Collision check flags
+            let landing = false;
+
+            platforms.forEach(p => {
+                // Check for collision
+                if (
+                    player.x < p.x + p.width &&
+                    player.x + player.width > p.x &&
+                    player.y < p.y + p.height &&
+                    player.y + player.height > p.y
+                ) {
+                    // --- Standard Platform Collision Response ---
+
+                    // 1. Vertical collision (landing on top)
+                    if (player.vy > 0 && player.y + player.height - player.vy <= p.y) {
+                        player.y = p.y - player.height;
+                        player.vy = 0;
+                        landing = true;
+                    }
+                    // 2. Vertical collision (hitting bottom)
+                    else if (player.vy < 0 && player.y - player.vy >= p.y + p.height) {
+                        player.y = p.y + p.height;
+                        player.vy = 0;
+                    }
+                    // 3. Horizontal collision (against sides of ALL platforms)
+                    else if (player.vy === 0) { 
+                        if (player.vx > 0) player.x = p.x - player.width;
+                        if (player.vx < 0) player.x = p.x + p.width;
+                    }
+                    // The player collision with walls is handled by the platform collision above.
+                }
+            });
+            
+            player.onGround = landing;
+
+            // Final boundary check for falling off the bottom
+            if (player.y + player.height > canvas.height) {
+                player.y = canvas.height - player.height;
+                player.vy = 0;
+                player.onGround = true;
+            }
+        }
+
+        function updateGame() {
+            if (isGameOver) return;
+
+            updatePlayer();
+
+            enemies.forEach(e => e.update(platforms));
+
+            // Update and filter projectiles
+            projectiles.forEach(p => p.update());
+            projectiles = projectiles.filter(p => p.isLive);
+        }
+
+        function drawGame() {
+            // Clear canvas
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            // 1. Draw Environment Elements (Background, Interior Wall, Doors)
+            environmentElements.forEach(e => {
+                ctx.fillStyle = e.color;
+                ctx.fillRect(e.x, e.y, e.width, e.height);
+            });
+
+            // 2. Draw Platforms (Foreground Walls/Floors)
+            platforms.forEach(p => {
+                ctx.fillStyle = p.color;
+                ctx.fillRect(p.x, p.y, p.width, p.height);
+            });
+
+            // 3. Draw Projectiles
+            projectiles.forEach(p => p.draw());
+
+            // 4. Draw Enemies
+            enemies.forEach(e => e.draw());
+
+            // 5. Draw Player
+            ctx.fillStyle = player.color;
+            ctx.fillRect(player.x, player.y, player.width, player.height);
+
+            // Draw player's gun (simple rectangle)
+            ctx.fillStyle = '#444';
+            ctx.fillRect(player.x + (player.facing > 0 ? player.width : -5), player.y + 10, 10, 3);
+
+            // 6. Draw HUD (Health and Score)
+            ctx.fillStyle = '#fff';
+            ctx.font = '10px "Press Start 2P"';
+            ctx.fillText(`HEALTH: ${'♥'.repeat(player.health)}`, 25, 20);
+            ctx.fillText(`ENEMIES: ${enemies.filter(e => e.isAlive).length}`, canvas.width - 150, 20);
+        }
+
+        function gameLoop() {
+            updateGame();
+            drawGame();
+        }
+
+        function checkWinCondition() {
+            if (enemies.filter(e => e.isAlive).length === 0) {
+                endGame("VICTORY! All threats neutralized.");
+            }
+        }
+
+        function endGame(message) {
+            isGameOver = true;
+            clearInterval(gameLoopInterval);
+            messageText.textContent = message;
+            messageBox.style.display = 'block';
+        }
+
+        function startGame() {
+            messageBox.style.display = 'none';
+            initGame();
+            if (gameLoopInterval) {
+                clearInterval(gameLoopInterval);
+            }
+            gameLoopInterval = setInterval(gameLoop, 1000 / 60); // 60 FPS
+            // Ensure first draw happens immediately
+            drawGame();
+        }
+
+        // Start the game when the window loads
+        window.onload = startGame;
+
+    </script>
+</body>
+</html>
